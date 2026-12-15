@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import copy
 import contextvars
 import logging
 import weakref
@@ -249,9 +250,10 @@ class GatewayPluginInjectionMixin:
         """Current gateway authorization for the route the injected turn will run as. Host-side
         plugin code is trusted to ask, never to widen access: a stored or supplied route must pass
         today's allowlists / pairing / allow-all, and adapter-time grants (Discord roles) do not count."""
+        from hermes_cli.config_backend import ConfigBackendUnavailable
         try:
             authorized = self._is_user_authorized_for_source(source, allow_adapter_delegation=False)
-        except Exception:
+        except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- fail closed, never past the plugin
             logger.warning("Plugin message injection authorization check failed: plugin=%s %s",
                            plugin_id, target, exc_info=True)
             return False
@@ -262,8 +264,8 @@ class GatewayPluginInjectionMixin:
 
     def _plugin_session_key_admissible(self, session_key: str, *, plugin_home: Optional[Path], plugin_id: str) -> bool:
         """Synchronous refusal of a keyed injection into another profile's session (local or
-        messaging), so the plugin gets ``False``; an unknown key is decided at dispatch, as before.
-        Dispatch rechecks."""
+        messaging), or into a messaging session today's authorization refuses, so the plugin gets
+        ``False``; an unknown key is decided at dispatch, as before. Dispatch rechecks."""
         entry = self.session_store.lookup_by_session_key(session_key)
         if entry is None or entry.origin is None:
             return True
@@ -272,7 +274,28 @@ class GatewayPluginInjectionMixin:
         if source.platform == Platform.LOCAL:
             return self._plugin_local_session(source, session_key, plugin_home=plugin_home,
                                               plugin_id=plugin_id) is not None
-        return self._plugin_messaging_session_owned(session_key, plugin_home=plugin_home, plugin_id=plugin_id)
+        if not self._plugin_messaging_session_owned(session_key, plugin_home=plugin_home, plugin_id=plugin_id):
+            return False
+        return self._plugin_injection_authorized(
+            self._plugin_wake_sender(entry, source, plugin_home=plugin_home), plugin_id=plugin_id,
+            target=f"session={session_key}")
+
+    def _plugin_wake_sender(self, entry, source: SessionSource, *, plugin_home: Optional[Path]) -> SessionSource:
+        """The stored route's sender, as its adapter saw it at intake. The routing entry never keeps
+        ``is_bot``, so an allowed bot (``{PLATFORM}_ALLOW_BOTS``) that spoke last would read as an
+        unlisted person. Under the session authority that same sender's own committed envelope still
+        records the flag; only the flag is taken from it, never another sender or route."""
+        from gateway.session_authorities import authority_for_home
+        from gateway.session_automation import committed_route_envelope
+        authority = authority_for_home(self, plugin_home) if plugin_home is not None else None
+        if authority is None or source.is_bot or not source.user_id:
+            return source
+        envelope = committed_route_envelope(authority, entry, user_id=source.user_id)
+        if (envelope or {}).get("source", {}).get("is_bot") is not True:
+            return source
+        sender = copy.copy(source)
+        sender.is_bot = True
+        return sender
 
     def _plugin_messaging_session_owned(self, session_key: str, *, plugin_home: Optional[Path],
                                         plugin_id: str) -> bool:
@@ -325,7 +348,8 @@ class GatewayPluginInjectionMixin:
                                                                plugin_home=plugin_home)
         if not self._plugin_messaging_session_owned(session_key, plugin_home=plugin_home, plugin_id=plugin_id):
             return False
-        if not self._plugin_injection_authorized(source, plugin_id=plugin_id, target=f"session={session_key}"):
+        if not self._plugin_injection_authorized(self._plugin_wake_sender(entry, source, plugin_home=plugin_home),
+                                                 plugin_id=plugin_id, target=f"session={session_key}"):
             return False
 
         adapter = self._delivery_adapter_for(source)
